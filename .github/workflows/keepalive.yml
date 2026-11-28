@@ -1,14 +1,17 @@
 name: Keepalive Workflow
 
-# 防止 GitHub Actions 在 60 天不活动后自动禁用工作流
-# 每 50 天运行一次，保持工作流活跃
+# 防止 GitHub Actions 在 60 天无仓库提交后自动禁用定时工作流
+# 每月 1 日推送一次空提交以重置 60 天不活跃计时器
 
 on:
   schedule:
-    # 每 50 天运行一次 (每月 1 日和 21 日 UTC 1:00)
-    - cron: '0 1 1,21 * *'
+    # 每月 1 日 UTC 1:00 运行一次
+    - cron: '0 1 1 * *'
   # 手动触发
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   keepalive:
@@ -18,7 +21,9 @@ jobs:
       - name: 检出代码
         uses: actions/checkout@v4
 
-      - name: 保持工作流活跃
+      - name: 推送保活空提交
         run: |
-          echo "Keepalive ping at $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
-          echo "This workflow prevents GitHub from automatically disabling scheduled workflows."
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit --allow-empty -m "chore: keepalive $(date -u '+%Y-%m-%d') [skip ci]"
+          git push

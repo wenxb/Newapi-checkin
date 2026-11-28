@@ -99,6 +99,7 @@ def detect_risk_control(status_code: int = 200, response_text: str = '', data: d
     waf_keywords = [
         ('aliyun_waf', '阿里云盾 WAF 挑战'),
         ('acw_sc__v2', '阿里云盾 JS 挑战'),
+        ('var arg1=', '阿里云盾 JS 挑战'),
         ('baxia-dialog', '阿里云滑块验证弹窗'),
         ('punish', '安全风控惩罚/拦截页面'),
         ('滑动验证', '滑动验证码拦截'),
@@ -115,6 +116,12 @@ def detect_risk_control(status_code: int = 200, response_text: str = '', data: d
     for kw, label in waf_keywords:
         if kw in lower_text:
             return True, f'命中 WAF/滑块验证 ({label})'
+
+    # 2.5 非 401 时的通用 WAF/HTML 挑战兜底
+    if status_code != 401:
+        is_waf, waf_reason = detect_waf_block(status_code, response_text)
+        if is_waf:
+            return True, waf_reason
 
     # 3. JSON 消息体关键词检测
     msg = ''
@@ -162,6 +169,7 @@ class CloudflareBypasser:
         self._playwright_available = self._check_playwright()
         self.user_info_cache = None  # 浏览器会话内获取的用户信息
         self.history_cache = None    # 浏览器会话内获取的签到历史
+        self.checkin_cache = None    # 浏览器会话内获取的签到结果
         self.all_cookies = {}        # 浏览器会话内获取的所有 cookie
 
     def _check_playwright(self) -> bool:
@@ -176,12 +184,12 @@ class CloudflareBypasser:
 
     def _solve_cf_challenge(self, page, max_attempts: int = 5, wait_seconds: int = 8) -> bool:
         """
-        磻解 CF 验证挑战
+        解决 CF 验证挑战
         """
         for attempt in range(max_attempts):
             title = page.title()
             current_url = page.url
-            print(f'[CF 绕过] 检查 CF 猡证状态 (尝试 {attempt + 1}/{max_attempts}): Title="{title[:50]}"')
+            print(f'[CF 绕过] 检查 CF 验证状态 (尝试 {attempt + 1}/{max_attempts}): Title="{title[:50]}"')
 
             is_cf_challenge = (
                 'Just a moment' in title or
@@ -246,15 +254,38 @@ class CloudflareBypasser:
                     if proxy_url:
                         proxy_config = {'server': proxy_url}
 
-                browser = p.chromium.launch(
-                    headless=True,
-                    proxy=proxy_config,
-                    args=[
-                        '--disable-blink-features=AutomationControlled',
-                        '--no-sandbox',
-                        '--disable-dev-shm-usage',
-                    ]
-                )
+                launch_args = [
+                    '--disable-blink-features=AutomationControlled',
+                    '--no-sandbox',
+                    '--disable-dev-shm-usage',
+                ]
+                try:
+                    browser = p.chromium.launch(
+                        headless=True,
+                        proxy=proxy_config,
+                        args=launch_args
+                    )
+                except Exception as launch_err:
+                    # 本地环境未下载 Playwright 对应版本内核时，回退到系统已安装的 Chrome/Chromium
+                    fallback_path = None
+                    for candidate in (
+                        '/usr/bin/google-chrome',
+                        '/usr/bin/google-chrome-stable',
+                        '/usr/bin/chromium',
+                        '/usr/bin/chromium-browser',
+                    ):
+                        if os.path.exists(candidate):
+                            fallback_path = candidate
+                            break
+                    if not fallback_path:
+                        raise launch_err
+                    print(f'[WAF 绕过] Playwright 内置内核不可用，回退至系统浏览器: {fallback_path}')
+                    browser = p.chromium.launch(
+                        headless=True,
+                        executable_path=fallback_path,
+                        proxy=proxy_config,
+                        args=launch_args
+                    )
 
                 context = browser.new_context(
                     user_agent='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
@@ -309,7 +340,11 @@ class CloudflareBypasser:
                 page.wait_for_timeout(2500)  # 等自动刷新完成
 
                 if self.user_id:
-                    page.evaluate(f'() => localStorage.setItem("user", JSON.stringify({{"id": {self.user_id}}}))')
+                    try:
+                        uid_val = int(self.user_id) if str(self.user_id).isdigit() else str(self.user_id)
+                        page.evaluate('(uid) => localStorage.setItem("user", JSON.stringify({id: uid}))', uid_val)
+                    except Exception:
+                        pass
 
                 # 浏览器内一次会话完成: 登录(如有) + 用户信息 + 签到 + 签到历史
                 user_id = self.user_id or 0
@@ -330,6 +365,7 @@ class CloudflareBypasser:
                         'New-API-User': String(currentUid)
                     };
                     const out = { user_info: null, checkin: null, history: null };
+                    let loginFailed = false;
 
                     // 1. 如果提供了用户名和密码，在浏览器上下文中执行登录
                     if (username && password) {
@@ -343,7 +379,7 @@ class CloudflareBypasser:
                             const loginText = await loginResp.text();
                             let loginJson = null;
                             try { loginJson = JSON.parse(loginText); } catch(e) {}
-                            if (loginJson && loginJson.success && loginJson.data) {
+                            if (loginResp.status === 200 && loginJson && loginJson.success && loginJson.data) {
                                 if (loginJson.data.id) {
                                     currentUid = loginJson.data.id;
                                     headers['New-API-User'] = String(currentUid);
@@ -358,37 +394,45 @@ class CloudflareBypasser:
                                         httpStatus: loginResp.status
                                     };
                                 }
-                            } else if (isAgentRouter) {
+                            } else {
+                                loginFailed = true;
+                                const errDetail = loginJson
+                                    ? (loginJson.message || '登录失败')
+                                    : ('HTTP ' + loginResp.status + ': ' + loginText.substring(0, 100));
                                 out.checkin = {
                                     success: false,
-                                    message: loginJson ? (loginJson.message || '登录失败') : ('登录失败: ' + loginText.substring(0, 100)),
+                                    loginFailed: true,
+                                    message: errDetail.includes('登录') ? errDetail : ('登录失败: ' + errDetail),
                                     httpStatus: loginResp.status
                                 };
                             }
                         } catch(e) {
-                            if (isAgentRouter) out.checkin = { success: false, error: e.message };
+                            loginFailed = true;
+                            out.checkin = { success: false, loginFailed: true, error: e.message, httpStatus: 0 };
                         }
                     }
 
                     // 2. 获取用户信息
-                    try {
-                        const r = await fetch('/api/user/self', { headers, credentials: 'include' });
-                        const t = await r.text();
+                    if (!loginFailed) {
                         try {
-                            const j = JSON.parse(t);
-                            out.user_info = { success: j.success === true, data: j.data || null,
-                                              message: j.message, httpStatus: r.status };
-                            if (j.data && j.data.id) {
-                                currentUid = j.data.id;
-                                headers['New-API-User'] = String(currentUid);
+                            const r = await fetch('/api/user/self', { headers, credentials: 'include' });
+                            const t = await r.text();
+                            try {
+                                const j = JSON.parse(t);
+                                out.user_info = { success: r.status === 200 && j.success === true, data: j.data || null,
+                                                  message: j.message || '', httpStatus: r.status };
+                                if (j.data && j.data.id) {
+                                    currentUid = j.data.id;
+                                    headers['New-API-User'] = String(currentUid);
+                                }
+                            } catch (e) {
+                                out.user_info = { error: '非 JSON: ' + t.substring(0, 100), httpStatus: r.status };
                             }
-                        } catch (e) {
-                            out.user_info = { error: '非 JSON: ' + t.substring(0, 100), httpStatus: r.status };
-                        }
-                    } catch (e) { out.user_info = { error: e.message }; }
+                        } catch (e) { out.user_info = { error: e.message }; }
+                    }
 
                     // 3. 执行签到（非 AgentRouter 且尚未完成签到时请求 /api/user/sign_in）
-                    if (!isAgentRouter && !out.checkin) {
+                    if (!isAgentRouter && !out.checkin && !loginFailed) {
                         try {
                             const resp = await fetch('/api/user/sign_in', {
                                 method: 'POST',
@@ -396,22 +440,44 @@ class CloudflareBypasser:
                                 credentials: 'include'
                             });
                             const text = await resp.text();
-                            try {
-                                const data = JSON.parse(text);
-                                const success = data.success === true || data.status === 'success' || data.ret === 1 || data.code === 0;
-                                const message = data.message || data.msg || data.data || '签到完成';
-                                const msgStr = typeof message === 'string' ? message : JSON.stringify(message);
-                                const alreadyKeywords = ['已签到', '已经签到', 'already', '重复签到', '今日已签'];
-                                const alreadyCheckedIn = !success && alreadyKeywords.some(k => msgStr.includes(k));
+                            if (resp.status === 401) {
+                                const authMsg = (out.user_info && out.user_info.message)
+                                    ? out.user_info.message
+                                    : 'Session 已过期或无效';
                                 out.checkin = {
-                                    success: success || alreadyCheckedIn,
-                                    alreadyCheckedIn,
-                                    message: msgStr,
-                                    httpStatus: resp.status,
-                                    data: data
+                                    success: false,
+                                    alreadyCheckedIn: false,
+                                    sessionExpired: true,
+                                    message: '认证失败 (HTTP 401): ' + authMsg + '，请重新获取 Session Cookie 或改用账号密码登录',
+                                    httpStatus: 401
                                 };
-                            } catch(e) {
-                                out.checkin = { error: 'Response is not JSON: ' + text.substring(0, 200), httpStatus: resp.status, success: false };
+                            } else {
+                                try {
+                                    const data = JSON.parse(text);
+                                    const success = resp.status === 200 && (
+                                        data.success === true || data.status === 'success' || data.ret === 1 || data.code === 0
+                                    );
+                                    const rawMessage = data.message || data.msg || (typeof data.data === 'string' ? data.data : '');
+                                    const msgStr = rawMessage
+                                        ? (typeof rawMessage === 'string' ? rawMessage : JSON.stringify(rawMessage))
+                                        : (success ? '签到完成' : ('签到失败 (HTTP ' + resp.status + ')'));
+                                    const alreadyKeywords = ['已签到', '已经签到', 'already', '重复签到', '今日已签'];
+                                    const alreadyCheckedIn = !success && alreadyKeywords.some(k => msgStr.includes(k));
+                                    const sessionExpired = !success && !alreadyCheckedIn && Boolean(
+                                        (out.user_info && out.user_info.httpStatus === 401) ||
+                                        msgStr.includes('未登录') || msgStr.includes('无权进行此操作')
+                                    );
+                                    out.checkin = {
+                                        success: success || alreadyCheckedIn,
+                                        alreadyCheckedIn,
+                                        sessionExpired,
+                                        message: msgStr,
+                                        httpStatus: resp.status,
+                                        data: data
+                                    };
+                                } catch(e) {
+                                    out.checkin = { error: 'Response is not JSON: ' + text.substring(0, 200), httpStatus: resp.status, success: false };
+                                }
                             }
                         } catch(e) {
                             out.checkin = { error: e.message, success: false, httpStatus: 0 };
@@ -419,7 +485,8 @@ class CloudflareBypasser:
                     }
 
                     // 4. 签到历史（AgentRouter 使用 /api/log/self?type=4，其他使用 /api/user/checkin）
-                    if (isAgentRouter) {
+                    const authInvalid = loginFailed || Boolean(out.checkin && out.checkin.sessionExpired);
+                    if (!authInvalid && isAgentRouter) {
                         try {
                             const r = await fetch('/api/log/self?type=4', { headers, credentials: 'include' });
                             const t = await r.text();
@@ -445,7 +512,7 @@ class CloudflareBypasser:
                                 out.history = { error: '非 JSON', httpStatus: r.status };
                             }
                         } catch (e) { out.history = { error: e.message }; }
-                    } else {
+                    } else if (!authInvalid) {
                         try {
                             const now = new Date();
                             const month = now.getFullYear() + '-' + String(now.getMonth() + 1).padStart(2, '0');
@@ -481,18 +548,27 @@ class CloudflareBypasser:
                 self.user_info_cache = browser_data.get('user_info') or {}
                 self.history_cache = browser_data.get('history') or {}
                 checkin_result = browser_data.get('checkin') or {}
+                self.checkin_cache = checkin_result
 
                 if isinstance(self.user_info_cache.get('data'), dict) and self.user_info_cache['data'].get('id'):
                     self.user_id = str(self.user_info_cache['data']['id'])
 
                 print(f'[WAF 绕过] 签到结果: {checkin_result.get("message", checkin_result.get("error", "unknown"))}')
                 u_info = browser_data.get('user_info') or {}
-                print(f'[WAF 绕过] 用户信息: {("success" if u_info.get("success") else "failed")}')
+                if u_info.get("success"):
+                    print('[WAF 绕过] 用户信息: success')
+                elif u_info:
+                    u_err = u_info.get("message") or u_info.get("error") or "unknown"
+                    u_status = u_info.get("httpStatus")
+                    status_part = f' (HTTP {u_status})' if u_status else ''
+                    print(f'[WAF 绕过] 用户信息: failed{status_part} - {u_err}')
+                else:
+                    print('[WAF 绕过] 用户信息: skipped')
                 hist = browser_data.get("history") or {}
                 if hist.get("success"):
                     print(f'[WAF 绕过] 签到历史: success')
-                elif hist.get("httpStatus") == 200 and not hist.get("error"):
-                    pass  # 站点未开放签到历史接口，属于正常情况，静默处理
+                elif not hist or (hist.get("httpStatus") == 200 and not hist.get("error")):
+                    pass  # 站点未开放签到历史接口或因认证失败跳过，静默处理
                 else:
                     print(f'[WAF 绕过] 签到历史: failed')
 
@@ -523,8 +599,11 @@ class CloudflareBypasser:
             return {'success': False, 'message': 'Playwright 登录绕过失败', 'checked_in': False}
         return {
             'success': res.get('success', False),
-            'message': res.get('message', ''),
+            'message': res.get('message', res.get('error', '')),
             'checked_in': not res.get('alreadyCheckedIn', False) if res.get('success') else False,
+            'login_failed': bool(res.get('loginFailed')),
+            'session_expired': bool(res.get('sessionExpired')),
+            'http_status': res.get('httpStatus'),
             'data': res.get('data', {})
         }
 

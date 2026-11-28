@@ -153,8 +153,10 @@ class NewAPICheckin:
         self.password = (password or '').strip()
         self.original_cf_clearance = cf_clearance
         self.cf_bypassed = False
-        self.browser_user_info = None  # Playwright 会话内获取的用户信息缓存
-        self.browser_history = None    # Playwright 会话内获取的签到历史缓存
+        self.browser_user_info = None      # Playwright 会话内获取的用户信息缓存
+        self.browser_history = None        # Playwright 会话内获取的签到历史缓存
+        self.browser_checkin_result = None # Playwright 会话内已完成的签到结果缓存
+        self.auth_failed_message = None    # 登录失败错误信息缓存
         self.login_data = None
         self.logged_in = False
         self.checkin_count = 0
@@ -278,7 +280,7 @@ class NewAPICheckin:
                     # 直连模式下（如 AnyRouter），尝试 Playwright 浏览器绕过
                     print(f'[WAF] 登录时检测到 {risk_reason}，尝试浏览器绕过...')
                     res = self._cf_bypass_login()
-                    if not res.get('success'):
+                    if not res.get('success') and not res.get('login_failed') and not res.get('session_expired'):
                         res['is_risk_control'] = True
                     return res
 
@@ -320,10 +322,13 @@ class NewAPICheckin:
                 is_rc, reason_rc = False, ''
                 if detect_risk_control:
                     is_rc, reason_rc = detect_risk_control(resp.status_code, resp.text, data)
+                if not is_rc:
+                    self.auth_failed_message = f'登录失败: {msg}'
                 return {
                     'success': False,
                     'message': f'登录失败: {msg}',
                     'checked_in': False,
+                    'login_failed': not is_rc,
                     'is_risk_control': is_rc
                 }
 
@@ -352,6 +357,9 @@ class NewAPICheckin:
 
         print('[WAF] 开始 Playwright 登录绕过流程...')
         res = bypasser.bypass_and_login()
+        self.browser_user_info = bypasser.user_info_cache
+        self.browser_history = bypasser.history_cache
+        self.browser_checkin_result = getattr(bypasser, 'checkin_cache', None)
         if res.get('success'):
             self.cf_bypassed = True
             self.logged_in = True
@@ -363,10 +371,10 @@ class NewAPICheckin:
             if bypasser.user_id:
                 self.user_id = str(bypasser.user_id)
                 self.session.headers.update({'new-api-user': str(self.user_id)})
-            self.browser_user_info = bypasser.user_info_cache
-            self.browser_history = bypasser.history_cache
             if self.browser_user_info and self.browser_user_info.get('data'):
                 self.login_data = self.browser_user_info.get('data')
+        elif res.get('login_failed'):
+            self.auth_failed_message = res.get('message') or '登录失败'
         return res
 
     def get_user_info(self, verbose: bool = False) -> Optional[dict]:
@@ -591,6 +599,19 @@ class NewAPICheckin:
 
     def _checkin_standard(self) -> dict:
         """标准 NewAPI 签到流程"""
+        # 如果登录阶段已通过 Playwright 同会话完成了签到或确认凭据失败，直接复用结果避免重复请求
+        if self.browser_checkin_result is not None:
+            return self._format_browser_checkin_result(self.browser_checkin_result)
+        if self.auth_failed_message:
+            return {
+                'success': False,
+                'message': self.auth_failed_message,
+                'checkin_date': None,
+                'quota_awarded': None,
+                'login_failed': True,
+                'is_risk_control': False,
+            }
+
         result = {
             'success': False,
             'message': '',
@@ -602,7 +623,9 @@ class NewAPICheckin:
             resp = self.session.post(f'{self.base_url}/api/user/sign_in', timeout=30)
 
             if resp.status_code == 401:
-                result['message'] = '认证失败: Session 可能已过期，请重新获取'
+                result['message'] = '认证失败 (HTTP 401): Session 可能已过期，请重新获取或改用账号密码登录'
+                result['session_expired'] = True
+                result['is_risk_control'] = False
                 return result
 
             # 检测风控 / WAF
@@ -621,7 +644,11 @@ class NewAPICheckin:
                     return result
                 print(f'[WAF] 检测到拦截: {risk_reason}')
                 bypass_res = self._cf_bypass_checkin()
-                if not bypass_res.get('success'):
+                if (
+                    not bypass_res.get('success')
+                    and not bypass_res.get('session_expired')
+                    and not bypass_res.get('login_failed')
+                ):
                     bypass_res['is_risk_control'] = True
                 return bypass_res
 
@@ -636,13 +663,14 @@ class NewAPICheckin:
             if resp.status_code == 200:
                 if data.get('success'):
                     result['success'] = True
-                    result['message'] = data.get('message', '签到成功')
+                    result['message'] = data.get('message') or '签到成功'
 
-                    checkin_data = data.get('data', {})
-                    result['checkin_date'] = checkin_data.get('checkin_date')
-                    result['quota_awarded'] = checkin_data.get('quota_awarded')
+                    checkin_data = data.get('data') or {}
+                    if isinstance(checkin_data, dict):
+                        result['checkin_date'] = checkin_data.get('checkin_date')
+                        result['quota_awarded'] = checkin_data.get('quota_awarded')
                 else:
-                    msg = data.get('message', '签到失败')
+                    msg = data.get('message') or '签到失败'
                     result['message'] = msg
                     if detect_risk_control:
                         is_rc, reason_rc = detect_risk_control(resp.status_code, resp.text, data)
@@ -660,6 +688,59 @@ class NewAPICheckin:
             result['is_risk_control'] = True
         except Exception as e:
             result['message'] = f'未知错误: {e}'
+
+        return result
+
+    def _format_browser_checkin_result(self, browser_result: dict) -> dict:
+        """统一格式化 Playwright 浏览器会话返回的签到结果"""
+        result = {
+            'success': False,
+            'message': '',
+            'checkin_date': None,
+            'quota_awarded': None
+        }
+
+        if not browser_result:
+            result['message'] = 'WAF 绕过失败: 无法通过验证'
+            return result
+
+        if browser_result.get('error'):
+            result['message'] = f'WAF 绕过后签到失败: {browser_result["error"]}'
+            if browser_result.get('loginFailed'):
+                result['login_failed'] = True
+                result['is_risk_control'] = False
+            return result
+
+        if browser_result.get('loginFailed'):
+            result['message'] = browser_result.get('message', 'WAF 绕过后登录失败')
+            result['login_failed'] = True
+            http_status = browser_result.get('httpStatus')
+            result['is_risk_control'] = http_status in (403, 429)
+            return result
+
+        if browser_result.get('sessionExpired') or browser_result.get('httpStatus') == 401:
+            result['message'] = browser_result.get(
+                'message',
+                '认证失败 (HTTP 401): Session 已过期或无效，请重新获取 Session Cookie 或改用账号密码登录'
+            )
+            result['session_expired'] = True
+            result['is_risk_control'] = False
+            return result
+
+        if browser_result.get('alreadyCheckedIn'):
+            result['success'] = True
+            result['message'] = browser_result.get('message', '今日已签到 (WAF绕过)')
+        elif browser_result.get('success'):
+            result['success'] = True
+            result['message'] = browser_result.get('message', '签到成功 (WAF绕过)')
+            data = browser_result.get('data', {})
+            if isinstance(data, dict):
+                checkin_data = data.get('data', data)
+                if isinstance(checkin_data, dict):
+                    result['checkin_date'] = checkin_data.get('checkin_date')
+                    result['quota_awarded'] = checkin_data.get('quota_awarded')
+        else:
+            result['message'] = browser_result.get('message', 'WAF 绕过后签到失败')
 
         return result
 
@@ -703,13 +784,10 @@ class NewAPICheckin:
 
         self.cf_bypassed = True
 
-        if browser_result.get('error'):
-            result['message'] = f'WAF 绕过后签到失败: {browser_result["error"]}'
-            return result
-
         # 同一浏览器会话内顺带获取用户信息和签到历史，避免再次被 WAF 拦截
         self.browser_user_info = bypasser.user_info_cache
         self.browser_history = bypasser.history_cache
+        self.browser_checkin_result = browser_result
         if getattr(bypasser, 'all_cookies', None):
             self.session.cookies.update(bypasser.all_cookies)
         if bypasser.session_cookie:
@@ -719,21 +797,7 @@ class NewAPICheckin:
             self.user_id = str(bypasser.user_id)
             self.session.headers.update({'new-api-user': str(self.user_id)})
 
-        if browser_result.get('alreadyCheckedIn'):
-            result['success'] = True
-            result['message'] = browser_result.get('message', '今日已签到 (WAF绕过)')
-        elif browser_result.get('success'):
-            result['success'] = True
-            result['message'] = browser_result.get('message', '签到成功 (WAF绕过)')
-            data = browser_result.get('data', {})
-            if isinstance(data, dict):
-                checkin_data = data.get('data', data)
-                result['checkin_date'] = checkin_data.get('checkin_date')
-                result['quota_awarded'] = checkin_data.get('quota_awarded')
-        else:
-            result['message'] = browser_result.get('message', 'WAF 绕过后签到失败')
-
-        return result
+        return self._format_browser_checkin_result(browser_result)
 
     def get_checkin_history(self, month: str = None, verbose: bool = False) -> Optional[dict]:
         """
@@ -1045,13 +1109,21 @@ def main():
             err_msg = result.get('message', '')
             is_risk = result.get('is_risk_control', False)
 
-            # 凭据错误不重试
-            if '密码错误' in err_msg or '未配置' in err_msg:
+            # 凭据错误或 Session 过期不重试
+            if (
+                result.get('session_expired')
+                or result.get('login_failed')
+                or '密码错误' in err_msg
+                or '未配置' in err_msg
+                or '认证失败' in err_msg
+                or 'http 401' in err_msg.lower()
+                or 'session' in err_msg.lower()
+            ):
                 break
 
             # 错误消息智能匹配风控/拦截特征
             if not is_risk:
-                risk_clues = ['风控', '频繁', '验证', '滑块', '拦截', '403', '429', 'waf', '超时', '网络请求失败', 'timed out']
+                risk_clues = ['风控', '频繁', '验证', '滑块', '拦截', '403', '429', 'waf', '超时', '网络请求失败', 'timed out', 'failed to fetch']
                 if any(k in err_msg.lower() for k in risk_clues):
                     is_risk = True
 
@@ -1067,6 +1139,12 @@ def main():
                     import time
                     time.sleep(1.5)
                     continue
+            elif not client.use_proxy and is_risk and attempt < 2:
+                # 直连模式（如 AnyRouter）遇到偶发网络抖动或浏览器 fetch 异常时重试
+                print(f'  [直连重试] 遇到临时异常 ({err_msg})，3 秒后重试 ({attempt + 1}/2)...')
+                import time
+                time.sleep(3)
+                continue
             break
 
         checkin_count = 0  # 默认值，避免历史接口失败时未定义
@@ -1149,7 +1227,12 @@ def main():
                 'name': name,
                 'success': False,
                 'message': message,
-                'session_expired': 'session' in message.lower() or '认证' in message
+                'session_expired': (
+                    bool(result.get('session_expired'))
+                    or 'session' in message.lower()
+                    or '认证' in message
+                    or '401' in message
+                )
             }
             checkin_results.append(account_result)
 
@@ -1167,8 +1250,8 @@ def main():
     elif os.environ.get('DINGTALK_WEBHOOK'):
         print('[警告] 已配置 DINGTALK_WEBHOOK 但无法导入通知模块')
 
-    # 如果全部失败则返回错误码
-    if fail_count == len(accounts):
+    # 任一账号失败即返回非零退出码，避免 GitHub Actions 静默掩盖单站失效
+    if fail_count > 0:
         sys.exit(1)
 
 
