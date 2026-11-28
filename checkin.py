@@ -34,6 +34,47 @@ _CLASH_META_TYPES = {
     'Direct', 'Reject', 'RejectDrop', 'Compatible', 'Pass'
 }
 
+_CLASH_INFO_NODE_KEYWORDS = (
+    '剩余', '流量', '到期', '过期', '重置', '官网', '网址', '订阅',
+    '公告', '通知', '客服', '邀请', 'expire', 'traffic', 'reset', 'website'
+)
+
+_CLASH_REGION_PATTERNS = [
+    ('HK', ('hong kong', '香港', '🇭🇰', 'hk')),
+    ('TW', ('taiwan', '台湾', '🇹🇼', 'tw')),
+    ('SG', ('singapore', '新加坡', '狮城', '🇸🇬', 'sg')),
+    ('JP', ('japan', '日本', '🇯🇵', 'jp')),
+    ('KR', ('korea', '韩国', '🇰🇷', 'kr')),
+    ('MY', ('malaysia', '马来', '🇲🇾', 'my')),
+    ('UK', ('united kingdom', '英国', '🇬🇧', 'uk')),
+    ('DE', ('germany', '德国', '🇩🇪', 'de')),
+    ('NL', ('netherlands', '荷兰', '🇳🇱', 'nl')),
+    ('US', ('united states', '美国', '🇺🇸', 'usa', 'us ')),
+]
+
+_CLASH_ASIA_REGIONS = {'HK', 'TW', 'SG', 'JP', 'KR', 'MY'}
+
+
+def _is_valid_clash_node(name: str, info: dict) -> bool:
+    """过滤策略组、直连/拒绝与订阅信息伪节点（如剩余流量/套餐到期/官网等）"""
+    if name in ('自动选择', '故障转移', 'DIRECT', 'REJECT'):
+        return False
+    if info.get('type') in _CLASH_META_TYPES:
+        return False
+    low = name.lower()
+    return not any(kw in low for kw in _CLASH_INFO_NODE_KEYWORDS)
+
+
+def _get_clash_node_region(name: Optional[str]) -> str:
+    """从节点名提取地区标识，便于风控后跨地区轮换"""
+    if not name:
+        return 'OTHER'
+    low = name.lower()
+    for code, kws in _CLASH_REGION_PATTERNS:
+        if any(kw in low for kw in kws):
+            return code
+    return 'OTHER'
+
 
 def _resolve_clash_selector_group(all_proxies_map: dict, preferred_group: Optional[str] = None) -> Optional[str]:
     """自动识别 Clash / Mihomo 的主 Selector 策略组名称"""
@@ -86,16 +127,19 @@ def get_current_clash_node(controller_url: str = 'http://127.0.0.1:9090', group_
 
 def rotate_clash_proxy(controller_url: str = 'http://127.0.0.1:9090',
                        group_name: Optional[str] = None,
-                       exclude_nodes: set = None) -> Optional[str]:
+                       exclude_nodes: set = None,
+                       exclude_regions: set = None) -> Optional[str]:
     """
     通过 Mihomo / Clash External Controller 动态切换到下一个可用节点
-    优先选择已验证存活 (delay > 0) 且未被排除的健康节点
+    过滤伪信息节点，优先跨地区切换至已验证存活 (delay > 0) 的亚太优选节点
     """
     import urllib.request
     import urllib.parse
 
     if exclude_nodes is None:
         exclude_nodes = set()
+    if exclude_regions is None:
+        exclude_regions = set()
 
     try:
         # 1. 获取所有节点状态与延迟历史
@@ -115,39 +159,40 @@ def rotate_clash_proxy(controller_url: str = 'http://127.0.0.1:9090',
         current_leaf = _resolve_active_leaf_node(all_proxies_map, current_selected)
         current_set = {x for x in (current_selected, current_leaf) if x}
 
-        group_proxies = []
-        for p in group_data.get('all', []):
-            if p in ('自动选择', '故障转移', 'DIRECT', 'REJECT'):
-                continue
-            p_type = all_proxies_map.get(p, {}).get('type')
-            if p_type in _CLASH_META_TYPES:
-                continue
-            group_proxies.append(p)
+        group_proxies = [
+            p for p in group_data.get('all', [])
+            if _is_valid_clash_node(p, all_proxies_map.get(p, {}))
+        ]
+        if not group_proxies:
+            return None
 
-        # 3. 筛选存活节点（delay > 0 优先）
-        alive_candidates = []
+        # 3. 排序候选节点：存活优先 > 未失败地区优先 > 亚太地区优先 > 延迟低优先
+        scored = []
         for name in group_proxies:
+            if name in exclude_nodes or name in current_set:
+                continue
             p_info = all_proxies_map.get(name, {})
             history = p_info.get('history', [])
             delay = history[-1].get('delay', 0) if history else 0
-            if delay and delay > 0:
-                alive_candidates.append((name, delay))
+            alive_rank = 0 if (delay and delay > 0) else 1
+            region = _get_clash_node_region(name)
+            region_seen_rank = 1 if (region != 'OTHER' and region in exclude_regions) else 0
+            if region in _CLASH_ASIA_REGIONS:
+                region_pref_rank = 0
+            elif region == 'US':
+                region_pref_rank = 2
+            else:
+                region_pref_rank = 1
+            scored.append((alive_rank, region_seen_rank, region_pref_rank, delay or 99999, name))
 
-        alive_candidates.sort(key=lambda x: x[1])
-        candidate_names = [x[0] for x in alive_candidates] or group_proxies
-
-        # 过滤掉已排除节点和当前节点
-        filtered = [c for c in candidate_names if c not in exclude_nodes and c not in current_set]
-        if not filtered:
-            filtered = [c for c in group_proxies if c not in exclude_nodes and c not in current_set]
-
-        if not filtered:
-            # 如果所有候选都在排除列表中，兜底取未在当前节点的第一个
-            filtered = [c for c in group_proxies if c not in current_set]
-            if not filtered:
+        if not scored:
+            fallback = [c for c in group_proxies if c not in current_set]
+            if not fallback:
                 return None
-
-        next_node = filtered[0]
+            next_node = fallback[0]
+        else:
+            scored.sort()
+            next_node = scored[0][4]
 
         # 4. 下发切换指令
         switch_req = urllib.request.Request(
@@ -209,6 +254,7 @@ class NewAPICheckin:
         self.browser_history = None        # Playwright 会话内获取的签到历史缓存
         self.browser_checkin_result = None # Playwright 会话内已完成的签到结果缓存
         self.auth_failed_message = None    # 登录失败错误信息缓存
+        self.last_login_result = None      # 最近一次 login() 返回缓存（避免同节点重复撞风控）
         self.login_data = None
         self.logged_in = False
         self.checkin_count = 0
@@ -321,13 +367,15 @@ class NewAPICheckin:
                 if self.use_proxy:
                     # 代理模式下命中风控拦截（如阿里云盾滑块/验证码/403），直接判定当前节点已被风控
                     print(f'  [风控检测] 登录请求触发安全风控: {risk_reason}')
-                    return {
+                    res = {
                         'success': False,
                         'message': f'触发风控拦截 ({risk_reason})',
                         'checked_in': False,
                         'is_risk_control': True,
                         'http_status': resp.status_code
                     }
+                    self.last_login_result = res
+                    return res
                 else:
                     # 直连模式下（如 AnyRouter），尝试 Playwright 浏览器绕过
                     print(f'[WAF] 登录时检测到 {risk_reason}，尝试浏览器绕过...')
@@ -541,7 +589,10 @@ class NewAPICheckin:
 
         if self.username and self.password:
             if not self.logged_in:
-                login_res = self.login()
+                if self.last_login_result and not self.last_login_result.get('success') and self.last_login_result.get('is_risk_control'):
+                    login_res = self.last_login_result
+                else:
+                    login_res = self.login()
                 if not login_res['success']:
                     # 特殊处理：如果是 429 登录受限，若有 session，尝试从日志确认今日是否已签到
                     if login_res.get('http_status') == 429 and (self.session_cookie or self.session.cookies.get('session')):
@@ -553,6 +604,8 @@ class NewAPICheckin:
                             result['quota_awarded'] = log_info.get('quota_awarded', 12500000)
                             return result
                     result['message'] = login_res['message']
+                    if login_res.get('is_risk_control'):
+                        result['is_risk_control'] = True
                     return result
 
             # 登录成功后，从日志获取今日签到详情
@@ -1130,11 +1183,12 @@ def main():
             print(f'  账号: {masked_acc}')
 
         use_proxy = account.get('use_proxy')
-        max_retries = 3
+        max_retries = 5
         client = None
         user_info = None
         result = None
         exclude_nodes = set()
+        exclude_regions = set()
 
         for attempt in range(max_retries + 1):
             client = NewAPICheckin(
@@ -1179,11 +1233,17 @@ def main():
                 if any(k in err_msg.lower() for k in risk_clues):
                     is_risk = True
 
-            # 若使用代理且失败，自动换节点重试
+            # 若使用代理且失败，自动换节点重试（风控时优先跨地区切换）
             if client.use_proxy and attempt < max_retries:
                 if current_node:
                     exclude_nodes.add(current_node)
-                switched_node = rotate_clash_proxy(exclude_nodes=exclude_nodes)
+                    region = _get_clash_node_region(current_node)
+                    if region != 'OTHER':
+                        exclude_regions.add(region)
+                switched_node = rotate_clash_proxy(
+                    exclude_nodes=exclude_nodes,
+                    exclude_regions=exclude_regions
+                )
                 if switched_node:
                     trigger_label = '触发站点风控/滑块验证' if is_risk else '节点网络故障/响应异常'
                     print(f'  [风控自动换节点] {trigger_label} ({err_msg})')
