@@ -39,6 +39,7 @@ jobs:
           DINGTALK_WEBHOOK: ${{ secrets.DINGTALK_WEBHOOK }}
           DINGTALK_SECRET: ${{ secrets.DINGTALK_SECRET }}
           CHECKIN_PROXY_URL: ${{ env.CHECKIN_PROXY_URL }}
+          CLASH_PROXY_GROUP: ${{ env.CLASH_PROXY_GROUP }}
         run: python checkin.py
 
       - name: 停止 Clash 代理

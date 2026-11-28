@@ -29,22 +29,63 @@ except ImportError:
     send_checkin_notification = None
 
 
-def get_current_clash_node(controller_url: str = 'http://127.0.0.1:9090', group_name: str = '🔰节点选择') -> Optional[str]:
-    """获取当前 Clash 选中的出口节点名称"""
+_CLASH_META_TYPES = {
+    'Selector', 'URLTest', 'Fallback', 'LoadBalance',
+    'Direct', 'Reject', 'RejectDrop', 'Compatible', 'Pass'
+}
+
+
+def _resolve_clash_selector_group(all_proxies_map: dict, preferred_group: Optional[str] = None) -> Optional[str]:
+    """自动识别 Clash / Mihomo 的主 Selector 策略组名称"""
+    candidates_pref = []
+    if preferred_group:
+        candidates_pref.append(preferred_group)
+    env_group = os.environ.get('CLASH_PROXY_GROUP', '').strip()
+    if env_group and env_group not in candidates_pref:
+        candidates_pref.append(env_group)
+    candidates_pref.extend(['节点选择', '🔰节点选择', 'Proxy', 'PROXY', 'Select'])
+
+    for name in candidates_pref:
+        info = all_proxies_map.get(name)
+        if info and info.get('type') == 'Selector':
+            return name
+
+    for name, info in all_proxies_map.items():
+        if info.get('type') == 'Selector' and name != 'GLOBAL' and len(info.get('all', [])) > 1:
+            return name
+    return None
+
+
+def _resolve_active_leaf_node(all_proxies_map: dict, start_name: Optional[str]) -> Optional[str]:
+    """递归解析策略组当前实际指向的落地节点名称（如 节点选择 -> 自动选择 -> 🇯🇵 日本 01）"""
+    cur = start_name
+    visited = set()
+    while cur and cur not in visited:
+        visited.add(cur)
+        info = all_proxies_map.get(cur)
+        if not info or not info.get('now'):
+            return cur
+        cur = info.get('now')
+    return cur
+
+
+def get_current_clash_node(controller_url: str = 'http://127.0.0.1:9090', group_name: Optional[str] = None) -> Optional[str]:
+    """获取当前 Clash 选中的实际出口节点名称"""
     import urllib.request
-    import urllib.parse
     try:
-        encoded_group = urllib.parse.quote(group_name)
-        req = urllib.request.Request(f'{controller_url}/proxies/{encoded_group}')
+        req = urllib.request.Request(f'{controller_url}/proxies')
         with urllib.request.urlopen(req, timeout=3) as resp:
-            data = json.loads(resp.read().decode('utf-8'))
-            return data.get('now')
+            all_proxies_map = json.loads(resp.read().decode('utf-8')).get('proxies', {})
+        target_group = _resolve_clash_selector_group(all_proxies_map, group_name)
+        if not target_group:
+            return None
+        return _resolve_active_leaf_node(all_proxies_map, target_group)
     except Exception:
         return None
 
 
 def rotate_clash_proxy(controller_url: str = 'http://127.0.0.1:9090',
-                       group_name: str = '🔰节点选择',
+                       group_name: Optional[str] = None,
                        exclude_nodes: set = None) -> Optional[str]:
     """
     通过 Mihomo / Clash External Controller 动态切换到下一个可用节点
@@ -57,20 +98,31 @@ def rotate_clash_proxy(controller_url: str = 'http://127.0.0.1:9090',
         exclude_nodes = set()
 
     try:
-        encoded_group = urllib.parse.quote(group_name)
-
         # 1. 获取所有节点状态与延迟历史
         req_all = urllib.request.Request(f'{controller_url}/proxies')
         with urllib.request.urlopen(req_all, timeout=3) as resp:
             all_data = json.loads(resp.read().decode('utf-8'))
         all_proxies_map = all_data.get('proxies', {})
 
-        # 2. 获取当前策略组信息
-        req_group = urllib.request.Request(f'{controller_url}/proxies/{encoded_group}')
-        with urllib.request.urlopen(req_group, timeout=3) as resp:
-            group_data = json.loads(resp.read().decode('utf-8'))
-        current = group_data.get('now')
-        group_proxies = [p for p in group_data.get('all', []) if p not in ('自动选择', '故障转移', 'DIRECT', 'REJECT')]
+        # 2. 自动识别当前策略组信息
+        target_group = _resolve_clash_selector_group(all_proxies_map, group_name)
+        if not target_group:
+            return None
+        encoded_group = urllib.parse.quote(target_group)
+
+        group_data = all_proxies_map.get(target_group, {})
+        current_selected = group_data.get('now')
+        current_leaf = _resolve_active_leaf_node(all_proxies_map, current_selected)
+        current_set = {x for x in (current_selected, current_leaf) if x}
+
+        group_proxies = []
+        for p in group_data.get('all', []):
+            if p in ('自动选择', '故障转移', 'DIRECT', 'REJECT'):
+                continue
+            p_type = all_proxies_map.get(p, {}).get('type')
+            if p_type in _CLASH_META_TYPES:
+                continue
+            group_proxies.append(p)
 
         # 3. 筛选存活节点（delay > 0 优先）
         alive_candidates = []
@@ -85,13 +137,13 @@ def rotate_clash_proxy(controller_url: str = 'http://127.0.0.1:9090',
         candidate_names = [x[0] for x in alive_candidates] or group_proxies
 
         # 过滤掉已排除节点和当前节点
-        filtered = [c for c in candidate_names if c not in exclude_nodes and c != current]
+        filtered = [c for c in candidate_names if c not in exclude_nodes and c not in current_set]
         if not filtered:
-            filtered = [c for c in group_proxies if c not in exclude_nodes and c != current]
+            filtered = [c for c in group_proxies if c not in exclude_nodes and c not in current_set]
 
         if not filtered:
             # 如果所有候选都在排除列表中，兜底取未在当前节点的第一个
-            filtered = [c for c in group_proxies if c != current]
+            filtered = [c for c in group_proxies if c not in current_set]
             if not filtered:
                 return None
 

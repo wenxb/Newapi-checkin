@@ -28,24 +28,68 @@ gunzip -f "${ARCHIVE}"
 chmod +x "${BIN_NAME}"
 MIHOMO_BIN="${PROXY_DIR}/${BIN_NAME}"
 
-echo "[INFO] 正在拉取 Clash 节点配置..."
-if ! curl --retry 3 --retry-delay 3 -fsSLk -o config.yaml "${PROXY_SUBSCRIPTION_URL}"; then
+PROXY_SUBSCRIPTION_UA="${PROXY_SUBSCRIPTION_UA:-clash.meta}"
+
+echo "[INFO] 正在拉取 Clash 节点配置 (User-Agent: ${PROXY_SUBSCRIPTION_UA})..."
+if ! curl --retry 3 --retry-delay 3 -fsSLk -A "${PROXY_SUBSCRIPTION_UA}" -o config.yaml "${PROXY_SUBSCRIPTION_URL}"; then
     echo "[WARN] 拉取订阅失败，继续使用直连模式"
     exit 0
 fi
 
-# 确保配置包含 mixed-port 和 allow-lan
+if ! grep -q '^proxies:' config.yaml; then
+    echo "[WARN] 订阅内容不是有效的 Clash YAML 配置，继续使用直连模式"
+    exit 0
+fi
+
+# 确保配置包含 mixed-port、allow-lan、log-level 与 external-controller
 sed -i '/^mixed-port:/d' config.yaml
 sed -i '/^port:/d' config.yaml
 sed -i '/^socks-port:/d' config.yaml
 sed -i '/^allow-lan:/d' config.yaml
 sed -i '/^log-level:/d' config.yaml
-sed -i "1i mixed-port: ${PROXY_PORT}\nallow-lan: false\nlog-level: warning\n" config.yaml
+sed -i '/^external-controller:/d' config.yaml
+sed -i '/^secret:/d' config.yaml
+sed -i "1i mixed-port: ${PROXY_PORT}\nallow-lan: false\nlog-level: warning\nexternal-controller: 127.0.0.1:9090\n" config.yaml
 
 # 优化策略组健康检查参数：缩短检测间隔至 60 秒，测速地址改为高可用 204 地址
 sed -i 's|http://www.qualcomm.cn/generate_204|https://www.gstatic.com/generate_204|g' config.yaml
 sed -i 's|interval: 86400|interval: 60|g' config.yaml
 sed -i 's|interval: 7200|interval: 60|g' config.yaml
+
+# 确保 AgentRouter 域名优先走主代理组（避免被 cn / cn-ip 规则分流到 GitHub Runner 直连）
+python3 - <<'PY' || true
+import re
+
+with open('config.yaml', 'r', encoding='utf-8') as f:
+    text = f.read()
+
+selector = None
+m_groups = re.search(r'^proxy-groups:\s*$(.*?)(?=^[a-zA-Z0-9_-]+:|\Z)', text, re.M | re.S)
+if m_groups:
+    block = m_groups.group(1)
+    candidates = re.findall(r'-\s*name:\s*["\']?([^"\'\n]+?)["\']?\s*\n\s+type:\s*select\b', block)
+    for pref in ('节点选择', '🔰节点选择', 'Proxy', 'PROXY'):
+        if pref in candidates:
+            selector = pref
+            break
+    if not selector and candidates:
+        selector = candidates[0]
+
+if selector:
+    m_rules = re.search(r'^rules:\s*\n([ \t]*)-\s+', text, re.M)
+    if m_rules:
+        indent = m_rules.group(1)
+        insert_pos = text.find('\n', m_rules.start()) + 1
+        extra_rules = (
+            f"{indent}- DOMAIN-SUFFIX,air-outer.com,{selector}\n"
+            f"{indent}- DOMAIN-SUFFIX,agentrouter.org,{selector}\n"
+        )
+        if 'DOMAIN-SUFFIX,air-outer.com,' not in text:
+            text = text[:insert_pos] + extra_rules + text[insert_pos:]
+            with open('config.yaml', 'w', encoding='utf-8') as f:
+                f.write(text)
+            print(f"[INFO] 已添加 AgentRouter 强制代理规则 -> [{selector}]")
+PY
 
 echo "[INFO] 启动 mihomo 代理 (127.0.0.1:${PROXY_PORT})..."
 nohup "${MIHOMO_BIN}" -d "${PROXY_DIR}" -f config.yaml > mihomo.log 2>&1 &
@@ -75,11 +119,73 @@ fi
 
 echo "[SUCCESS] Clash 代理已就绪: ${PROXY_URL}"
 
-# 触发策略组延迟测速，预热并让“自动选择”优选出最低延迟且健康的可用节点
+# 自动探测策略组并触发延迟测速，让主选择组优选出最低延迟且健康的可用节点
 echo "[INFO] 正在对节点池进行健康测速与优选..."
-curl -fsS --max-time 5 "http://127.0.0.1:9090/group/%E8%87%AA%E5%8A%A8%E9%80%89%E6%8B%A9/delay?url=https://www.gstatic.com/generate_204&timeout=3000" > /dev/null 2>&1 || true
-curl -fsS -X PUT --max-time 3 "http://127.0.0.1:9090/proxies/%F0%9F%94%B0%E8%8A%82%E7%82%B9%E9%80%89%E6%8B%A9" \
-    -H "Content-Type: application/json" -d '{"name": "自动选择"}' > /dev/null 2>&1 || true
+DETECTED_SELECTOR="$(python3 - <<'PY' || true
+import json, urllib.request, urllib.parse
+
+base = 'http://127.0.0.1:9090'
+try:
+    with urllib.request.urlopen(f'{base}/proxies', timeout=5) as resp:
+        proxies = json.loads(resp.read().decode('utf-8')).get('proxies', {})
+except Exception:
+    raise SystemExit(0)
+
+selectors = [
+    name for name, info in proxies.items()
+    if info.get('type') == 'Selector' and name != 'GLOBAL' and len(info.get('all', [])) > 1
+]
+url_tests = [
+    name for name, info in proxies.items()
+    if info.get('type') == 'URLTest'
+]
+
+selector = None
+for pref in ('节点选择', '🔰节点选择', 'Proxy', 'PROXY'):
+    if pref in selectors:
+        selector = pref
+        break
+if not selector and selectors:
+    selector = selectors[0]
+
+auto_group = None
+for pref in ('自动选择', '♻️ 自动选择', 'Auto'):
+    if pref in url_tests:
+        auto_group = pref
+        break
+if not auto_group and url_tests:
+    auto_group = url_tests[0]
+
+if auto_group:
+    try:
+        q = urllib.parse.quote(auto_group)
+        urllib.request.urlopen(
+            f'{base}/group/{q}/delay?url=https://www.gstatic.com/generate_204&timeout=3000',
+            timeout=6
+        ).read()
+    except Exception:
+        pass
+
+if selector and auto_group and auto_group in proxies.get(selector, {}).get('all', []):
+    try:
+        q = urllib.parse.quote(selector)
+        req = urllib.request.Request(
+            f'{base}/proxies/{q}',
+            data=json.dumps({'name': auto_group}).encode('utf-8'),
+            headers={'Content-Type': 'application/json'},
+            method='PUT'
+        )
+        urllib.request.urlopen(req, timeout=3).read()
+    except Exception:
+        pass
+
+if selector:
+    print(selector)
+PY
+)"
+if [[ -n "${DETECTED_SELECTOR}" ]]; then
+    echo "[INFO] 已识别主策略组: ${DETECTED_SELECTOR}"
+fi
 
 # 验证出口节点国家
 TRACE="$(curl -fsS -k -x "${PROXY_URL}" --max-time 15 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null || true)"
@@ -92,4 +198,7 @@ if [[ -n "${GITHUB_ENV:-}" ]]; then
     echo "CHECKIN_PROXY_URL=${PROXY_URL}" >> "${GITHUB_ENV}"
     echo "HTTP_PROXY=${PROXY_URL}" >> "${GITHUB_ENV}"
     echo "HTTPS_PROXY=${PROXY_URL}" >> "${GITHUB_ENV}"
+    if [[ -n "${DETECTED_SELECTOR}" ]]; then
+        echo "CLASH_PROXY_GROUP=${DETECTED_SELECTOR}" >> "${GITHUB_ENV}"
+    fi
 fi
